@@ -1083,6 +1083,39 @@ def test_matthews_corrcoef(global_random_seed):
         assert_almost_equal(matthews_corrcoef(y_1, y_2, sample_weight=mask), 0.0)
 
 
+@pytest.mark.parametrize("extra_class", [False, True])
+@pytest.mark.parametrize("scale", [1.0, 2.0**500, 2.0**-500])
+def test_matthews_corrcoef_imbalanced_weights(extra_class, scale):
+    t = 2.0**-55
+    y_true = [0] * 4 + [1] * 4
+    y_pred = [0] * 5 + [1] * 3
+    weights = np.array([0.75] * 4 + [9 * t, 25 * t / 4, 25 * t / 2, 25 * t / 4])
+    if extra_class:
+        y_true.append(2)
+        y_pred.append(2)
+        weights = np.append(weights, 0.0)
+    # The exact 2x2 determinant formula, without subtracting squared totals.
+    expected = np.sqrt(3 * 25 * t / ((3 + 9 * t) * (34 * t)))
+    result = matthews_corrcoef(y_true, y_pred, sample_weight=weights * scale)
+    assert result == pytest.approx(expected, rel=1e-12)
+    assert matthews_corrcoef(
+        y_true, y_true, sample_weight=weights * scale
+    ) == pytest.approx(1)
+
+
+@pytest.mark.parametrize(
+    "weights",
+    [
+        [2, -1, 1, 1, -2, -2, -3, -3, 0],
+        [-2, 3, 0, 2, -2, -3, -3, -1, 3],
+    ],
+)
+def test_matthews_corrcoef_signed_weight_degeneracy(weights):
+    y_true = np.repeat(np.arange(3), 3)
+    y_pred = np.tile(np.arange(3), 3)
+    assert matthews_corrcoef(y_true, y_pred, sample_weight=weights) == 0.0
+
+
 def test_matthews_corrcoef_multiclass(global_random_seed):
     rng = np.random.RandomState(global_random_seed)
     ord_a = ord("a")

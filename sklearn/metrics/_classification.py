@@ -1318,28 +1318,66 @@ def matthews_corrcoef(y_true, y_pred, *, sample_weight=None):
     y_pred = lb.transform(y_pred)
 
     C = confusion_matrix(y_true, y_pred, sample_weight=sample_weight)
-    # Cast the confusion matrix to the maximum-precision float dtype for two
-    # reasons:
-    # 1. The covariance terms below reach n_samples**4, which overflows int64
-    #    for n_samples as small as ~55k (see issue #9622); floats keep the
-    #    computation exact up to 2**53 and accurate beyond.
-    # 2. The array API standard leaves integer-dtype __truediv__
-    #    implementation-defined, and array_api_strict intentionally raises
-    #    for it.
+    # Cast before products to avoid integer overflow (see issue #9622) and
+    # implementation-defined integer division in Array API backends.
     C = xp.astype(C, _max_precision_float_dtype(xp, device=device), copy=False)
-    t_sum = xp.sum(C, axis=1)
-    p_sum = xp.sum(C, axis=0)
-    n_correct = xp.linalg.trace(C)
-    n_samples = xp.sum(p_sum)
-    cov_ytyp = n_correct * n_samples - xp.sum(t_sum * p_sum)
-    cov_ypyp = n_samples**2 - xp.sum(p_sum * p_sum)
-    cov_ytyt = n_samples**2 - xp.sum(t_sum * t_sum)
+    if xp.any(C < 0):
+        # Preserve the existing convention for signed weights. The stable sums
+        # below use nonnegative cell masses.
+        t_sum, p_sum = xp.sum(C, axis=1), xp.sum(C, axis=0)
+        n_samples = xp.sum(p_sum)
+        cov_ytyp = xp.linalg.trace(C) * n_samples - xp.sum(t_sum * p_sum)
+        cov_ypyp = n_samples**2 - xp.sum(p_sum * p_sum)
+        cov_ytyt = n_samples**2 - xp.sum(t_sum * t_sum)
+        product = cov_ypyp * cov_ytyt
+        if float(product) == 0.0:
+            return 0.0
+        return float(cov_ytyp / xp.sqrt(product))
 
-    cov_ypyp_ytyt = cov_ypyp * cov_ytyt
-    if float(cov_ypyp_ytyt) == 0.0:
+    scale = xp.max(xp.abs(C))
+    if float(scale) == 0.0:
+        return 0.0
+    C = C / scale
+
+    if C.shape[0] == 2:
+        a, b, c, d = C[0, 0], C[0, 1], C[1, 0], C[1, 1]
+        cov_ytyp = 2 * (a * d - b * c)
+        cov_ypyp = 2 * (a + c) * (b + d)
+        cov_ytyt = 2 * (a + b) * (c + d)
+    else:
+
+        def sum_other_entries(values, axis):
+            # Prefix/suffix sums retain small classes next to a dominant class.
+            prefix = xp.cumulative_sum(values, axis=axis, include_initial=True)
+            suffix = xp.flip(
+                xp.cumulative_sum(
+                    xp.flip(values, axis=axis), axis=axis, include_initial=True
+                ),
+                axis=axis,
+            )
+            if axis == 0:
+                return prefix[:-1, ...] + suffix[1:, ...]
+            return prefix[:, :-1] + suffix[:, 1:]
+
+        diagonal = xp.eye(C.shape[0], dtype=xp.bool, device=device)
+        off_diagonal = xp.where(diagonal, 0.0, C)
+        outside_row_column = xp.sum(
+            xp.where(diagonal, 0.0, sum_other_entries(C, axis=0)), axis=1
+        )
+        cov_ytyp = xp.sum(
+            xp.linalg.diagonal(C) * outside_row_column
+            - xp.sum(off_diagonal, axis=0) * xp.sum(off_diagonal, axis=1)
+        )
+        marginals = xp.stack((xp.sum(C, axis=1), xp.sum(C, axis=0)))
+        covariances = xp.sum(marginals * sum_other_entries(marginals, axis=1), axis=1)
+        cov_ytyt, cov_ypyp = covariances[0], covariances[1]
+
+    # Separate square roots avoid underflow of the product for tiny weights.
+    denominator = xp.sqrt(cov_ypyp) * xp.sqrt(cov_ytyt)
+    if float(denominator) == 0.0:
         return 0.0
     else:
-        return float(cov_ytyp / xp.sqrt(cov_ypyp_ytyt))
+        return float(cov_ytyp / denominator)
 
 
 @validate_params(
